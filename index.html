@@ -27,6 +27,9 @@ ul{margin:6px 0;padding-left:20px;line-height:1.5}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .hrow{display:flex;gap:10px;align-items:center;margin:8px 0;font-size:14px}
 .hrow img{width:48px;height:48px;margin:0;border-radius:6px}
+#pick{padding:20px;font-size:18px;margin:12px 0}
+#preview{max-height:240px;object-fit:contain;background:#000}
+summary{cursor:pointer}
 .printonly{display:none}
 @media print{
   body{background:#fff;color:#000;max-width:none}
@@ -42,11 +45,15 @@ ul{margin:6px 0;padding-left:20px;line-height:1.5}
 <body>
 <div class="top noprint"><h2 data-i18n="title"></h2><button id="lang" class="small"></button></div>
 <div class="card warn" data-i18n="warn"></div>
-<div class="card"><span data-i18n="s1"></span><input id="model" type="file" accept=".onnx"><div id="mstatus" class="muted"></div></div>
-<div class="card"><span data-i18n="s2"></span><input id="image" type="file" accept="image/*"><img id="preview" hidden alt="MRI"></div>
-<div class="card"><span data-i18n="s3"></span><input id="age" type="number" min="0" max="120" inputmode="numeric" data-ph="agePh"></div>
-<div class="card"><span data-i18n="s4"></span><input id="prev" type="file" accept="image/*"><img id="prevpreview" hidden alt=""></div>
-<button id="run" disabled data-i18n="analyze"></button>
+<div class="card"><div id="mstatus"></div></div>
+<button id="pick" disabled data-i18n="pickBtn"></button>
+<input id="image" type="file" accept="image/*" hidden>
+<img id="preview" alt="MRI" hidden>
+<details class="card"><summary data-i18n="more"></summary>
+<div style="margin-top:10px"><span data-i18n="s3"></span><input id="age" type="number" min="0" max="120" inputmode="numeric" data-ph="agePh"></div>
+<div style="margin-top:14px"><span data-i18n="s4"></span><input id="prev" type="file" accept="image/*"><img id="prevpreview" hidden alt=""></div>
+</details>
+<details class="card" id="adv" hidden><summary data-i18n="adv"></summary><input id="model" type="file" accept=".onnx"></details>
 <div class="card" id="out" hidden></div>
 <div class="card noprint" id="histcard" hidden></div>
 <script>
@@ -56,7 +63,7 @@ const S = 224;
 const ACC = { overall: 95.6, cls: [83.5, 99.3, 100.0, 99.8] };
 let lang = "en";
 try { lang = localStorage.getItem("lang") || "en"; } catch (e) {}
-let session = null, ready = false, prevReady = false, mstate = "", last = null;
+let session = null, ready = false, prevReady = false, mstate = "loading", last = null, busy = false;
 
 const L = {
 en: {
@@ -65,8 +72,10 @@ en: {
   s1: "1. Model file (brain_mri.onnx)", s2: "2. MRI image",
   s3: "3. Patient age in years (optional, for age-specific survival figures)", agePh: "e.g. 45",
   s4: "4. Previous MRI of the same person (optional, to compare)",
+  pickBtn: "Choose MRI image and analyze", more: "Optional: age and previous scan", adv: "Advanced: choose a model file manually",
+  m_loading: "Loading model, please wait...", m_missing: "Model file not found on this site. Choose it under Advanced below.",
   analyze: "Analyze", analyzing: "Analyzing...", finding: "Finding affected area...",
-  m_auto: "Model loaded automatically.", m_saved: "Saved model loaded from this phone.",
+  m_auto: "Model ready.", m_saved: "Model ready (offline copy).",
   m_loaded_saved: "Model loaded and saved on this phone. You will not need to select it again.",
   m_loaded: "Model loaded (could not be saved on this phone).",
   m_fail: "Model failed to load. Check your internet connection and the file.",
@@ -146,8 +155,10 @@ bn: {
   s1: "1. মডেল ফাইল (brain_mri.onnx)", s2: "2. এমআরআই ছবি",
   s3: "3. রোগীর বয়স (বছরে, ঐচ্ছিক, বয়স অনুযায়ী বেঁচে থাকার তথ্যের জন্য)", agePh: "যেমন 45",
   s4: "4. একই ব্যক্তির আগের এমআরআই (ঐচ্ছিক, তুলনার জন্য)",
+  pickBtn: "এমআরআই ছবি বাছুন ও বিশ্লেষণ করুন", more: "ঐচ্ছিক: বয়স ও আগের স্ক্যান", adv: "উন্নত: নিজে মডেল ফাইল বাছুন",
+  m_loading: "মডেল লোড হচ্ছে, অপেক্ষা করুন...", m_missing: "এই সাইটে মডেল ফাইল পাওয়া যায়নি। নিচে উন্নত অংশে এটি বাছুন।",
   analyze: "বিশ্লেষণ করুন", analyzing: "বিশ্লেষণ চলছে...", finding: "আক্রান্ত অংশ খোঁজা হচ্ছে...",
-  m_auto: "মডেল স্বয়ংক্রিয়ভাবে লোড হয়েছে।", m_saved: "এই ফোনে সংরক্ষিত মডেল লোড হয়েছে।",
+  m_auto: "মডেল প্রস্তুত।", m_saved: "মডেল প্রস্তুত (অফলাইন কপি)।",
   m_loaded_saved: "মডেল লোড হয়েছে এবং এই ফোনে সংরক্ষিত হয়েছে। পরের বার আর বাছাই করতে হবে না।",
   m_loaded: "মডেল লোড হয়েছে (এই ফোনে সংরক্ষণ করা যায়নি)।",
   m_fail: "মডেল লোড হয়নি। ইন্টারনেট ও ফাইল পরীক্ষা করুন।",
@@ -228,7 +239,7 @@ const AGE_STATS = { 0: [[28, 6], [64, 21], [79, 34], [93, 79]], 1: [[97, 88]] };
 const ul = a => "<ul>" + a.map(x => "<li>" + x + "</li>").join("") + "</ul>";
 const argmax = a => a.indexOf(Math.max(...a));
 const tick = () => new Promise(r => setTimeout(r));
-const update = () => { $("run").disabled = !(session && ready); };
+const update = () => { $("pick").disabled = !session || busy; };
 const setStatus = () => { $("mstatus").textContent = mstate ? t("m_" + mstate) : ""; };
 const show = html => { $("out").hidden = false; $("out").innerHTML = html; };
 
@@ -273,10 +284,14 @@ async function idbSet(k, v) {
   } catch (e) { return false; }
 }
 (async () => {
-  let buf = await idbGet("model"), how = "saved";
-  if (!buf) { try { const r = await fetch("brain_mri.onnx"); if (r.ok) { buf = await r.arrayBuffer(); how = "auto"; } } catch (e) {} }
-  if (!buf) return;
-  try { await useModel(buf); mstate = how; } catch (e) { session = null; mstate = ""; }
+  let buf = null;
+  try { const r = await fetch("brain_mri.onnx", { cache: "no-cache" }); if (r.ok) buf = await r.arrayBuffer(); } catch (e) {}
+  if (buf) { try { await useModel(buf); mstate = "auto"; idbSet("model", buf); } catch (e) { session = null; } }
+  if (!session) {
+    const saved = await idbGet("model");
+    if (saved) { try { await useModel(saved); mstate = "saved"; } catch (e) { session = null; } }
+  }
+  if (!session) { mstate = "missing"; $("adv").hidden = false; $("adv").open = true; }
   setStatus(); update();
 })();
 $("model").onchange = async e => {
@@ -292,18 +307,20 @@ $("model").onchange = async e => {
 };
 
 // ---- Images ----
-function bindImage(inputId, imgId, setReady) {
+function bindImage(inputId, imgId, setReady, after) {
   $(inputId).onchange = e => {
     setReady(false); update();
     const f = e.target.files[0], img = $(imgId);
     if (!f) { img.hidden = true; return; }
-    img.onload = () => { img.hidden = false; setReady(true); update(); };
+    img.onload = () => { img.hidden = false; setReady(true); update(); if (after) after(); };
     img.onerror = () => show(t("imgfail"));
     img.src = URL.createObjectURL(f);
   };
 }
-bindImage("image", "preview", v => { ready = v; });
-bindImage("prev", "prevpreview", v => { prevReady = v; });
+bindImage("image", "preview", v => { ready = v; }, () => { if (session) runAnalysis(); });
+$("pick").onclick = () => { $("image").value = ""; $("image").click(); };
+$("age").oninput = () => { if (last) { last.age = $("age").value; renderResult(); } };
+bindImage("prev", "prevpreview", v => { prevReady = v; }, () => { if (ready && session) runAnalysis(); });
 
 function pixels(imgEl) {
   const c = document.createElement("canvas");
@@ -434,8 +451,8 @@ function renderResult() {
   $("pdf").onclick = () => window.print();
 }
 
-$("run").onclick = async () => {
-  $("run").disabled = true;
+async function runAnalysis() {
+  busy = true; update();
   try {
     show(t("analyzing"));
     const cur = pixels($("preview")), p = await probs(cur.data), k = argmax(p);
@@ -451,8 +468,8 @@ $("run").onclick = async () => {
     renderResult();
     renderHistory();
   } catch (err) { console.error(err); show(t("fail")); }
-  update();
-};
+  busy = false; update();
+}
 
 applyLang();
 </script>
