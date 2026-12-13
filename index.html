@@ -1,0 +1,460 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Brain MRI Checker</title>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+<style>
+body{font-family:system-ui,sans-serif;margin:0 auto;max-width:460px;padding:16px;background:#0f172a;color:#e2e8f0}
+.top{display:flex;justify-content:space-between;align-items:center}
+.card{background:#1e293b;border-radius:14px;padding:16px;margin-bottom:12px}
+.warn{background:#422006;color:#fde68a}
+input{width:100%;margin-top:8px;color:inherit}
+input[type=number]{box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #475569;background:#0f172a;font-size:16px}
+button,a.btn{display:block;box-sizing:border-box;width:100%;padding:14px;border:0;border-radius:10px;background:#2563eb;color:#fff;font-size:16px;text-align:center;text-decoration:none;margin:8px 0}
+a.btn,#pdf{background:#334155}
+button.small{display:inline-block;width:auto;padding:6px 12px;font-size:14px;margin:0;background:#334155}
+button:disabled{opacity:.4}
+img{width:100%;border-radius:10px;margin-top:10px}
+canvas{width:100%;border-radius:10px;margin-top:8px}
+h3{margin:16px 0 6px}
+p{margin:6px 0}
+ul{margin:6px 0;padding-left:20px;line-height:1.5}
+.low{background:#422006;color:#fde68a;border-radius:8px;padding:8px;margin:8px 0}
+.bar{height:8px;background:#38bdf8;border-radius:4px;margin:4px 0 10px}
+.muted{font-size:13px;color:#94a3b8;margin-top:6px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.hrow{display:flex;gap:10px;align-items:center;margin:8px 0;font-size:14px}
+.hrow img{width:48px;height:48px;margin:0;border-radius:6px}
+.printonly{display:none}
+@media print{
+  body{background:#fff;color:#000;max-width:none}
+  .noprint,.card:not(#out){display:none!important}
+  #out{background:#fff;color:#000;padding:0}
+  .printonly{display:block}
+  .bar{background:#2563eb!important;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  canvas{-webkit-print-color-adjust:exact;print-color-adjust:exact;max-width:300px}
+  .low{background:#fff3cd;color:#000}
+}
+</style>
+</head>
+<body>
+<div class="top noprint"><h2 data-i18n="title"></h2><button id="lang" class="small"></button></div>
+<div class="card warn" data-i18n="warn"></div>
+<div class="card"><span data-i18n="s1"></span><input id="model" type="file" accept=".onnx"><div id="mstatus" class="muted"></div></div>
+<div class="card"><span data-i18n="s2"></span><input id="image" type="file" accept="image/*"><img id="preview" hidden alt="MRI"></div>
+<div class="card"><span data-i18n="s3"></span><input id="age" type="number" min="0" max="120" inputmode="numeric" data-ph="agePh"></div>
+<div class="card"><span data-i18n="s4"></span><input id="prev" type="file" accept="image/*"><img id="prevpreview" hidden alt=""></div>
+<button id="run" disabled data-i18n="analyze"></button>
+<div class="card" id="out" hidden></div>
+<div class="card noprint" id="histcard" hidden></div>
+<script>
+const $ = id => document.getElementById(id);
+const S = 224;
+// Test accuracy per class (recall) from the Colab run of train_model_v2.py. Update these if you retrain.
+const ACC = { overall: 95.6, cls: [83.5, 99.3, 100.0, 99.8] };
+let lang = "en";
+try { lang = localStorage.getItem("lang") || "en"; } catch (e) {}
+let session = null, ready = false, prevReady = false, mstate = "", last = null;
+
+const L = {
+en: {
+  title: "Brain MRI Checker",
+  warn: "For education and demo purposes only. This is not a medical diagnosis. Always consult a doctor or radiologist for MRI reports.",
+  s1: "1. Model file (brain_mri.onnx)", s2: "2. MRI image",
+  s3: "3. Patient age in years (optional, for age-specific survival figures)", agePh: "e.g. 45",
+  s4: "4. Previous MRI of the same person (optional, to compare)",
+  analyze: "Analyze", analyzing: "Analyzing...", finding: "Finding affected area...",
+  m_auto: "Model loaded automatically.", m_saved: "Saved model loaded from this phone.",
+  m_loaded_saved: "Model loaded and saved on this phone. You will not need to select it again.",
+  m_loaded: "Model loaded (could not be saved on this phone).",
+  m_fail: "Model failed to load. Check your internet connection and the file.",
+  imgfail: "Could not open the image.",
+  fail: "Analysis failed. Make sure you selected the correct model file.",
+  pred: "Model prediction",
+  low: n => `Low confidence (${n}%). Treat this result as unreliable.`,
+  notmri: "This image does not look like a grayscale brain MRI. The model gives an answer for any picture, so this result may be meaningless.",
+  rel: "How reliable is this result?",
+  rel1: (x, s) => `In testing, the model correctly recognised ${x}% of real ${s} images.`,
+  rel2: x => `Overall test accuracy of this model: ${x}%.`,
+  rel3: "It was tested on one public dataset only. Scans from other hospitals or machines may give worse results.",
+  rel4: "The percentages shown are the model's own scores, not a guarantee.",
+  clin: "Clinical impression", next: "Usual next step:",
+  tests: "Medical tests", adv: "Clinical advice", pre: "Precautions",
+  life: "Approximate life expectancy", rec: "Recurrence rate",
+  forage: "For this age (American Cancer Society, 5-year relative survival):", general: "General",
+  ageEnter: "Enter the patient's age and run Analyze again to see age-specific figures.",
+  ageNone: "No age-specific survival figure is available for this tumor type.",
+  ageChild: "These published figures cover ages 15 and over. Tumors in children behave differently and need a pediatric specialist.",
+  ageLine: (n, lab, v) => `5-year survival, ${n}, ${lab}: about ${v}%`,
+  ageLab: ["age 15 to 39", "age 40 and over"],
+  gnames: ["Glioblastoma", "Anaplastic astrocytoma", "Low-grade diffuse astrocytoma", "Oligodendroglioma"],
+  mname: "Meningioma (all grades)",
+  statnote: "Figures are group statistics from published sources (Mayo Clinic, American Cancer Society, medical studies). They are not a prediction for any one person and depend on grade, age and treatment.",
+  affected: "Affected area", hl: "Highlighted region:", noclear: "No clear area", noarea: "No area highlighted.",
+  areanote: "Red shows where the model looked most for this prediction. It is not an exact tumor boundary, and left/right may be flipped compared with the patient.",
+  area: (v, h) => (v === "middle" && h === "center") ? "Center of the image" : `${v}-${h} part of the image`,
+  cmp: "Comparison with the previous scan", prevlbl: "Previous", currlbl: "Current",
+  cmpSame: n => `Top prediction unchanged: ${n}`, cmpDiff: (a, b) => `Top prediction changed: ${a} → ${b}`,
+  cmpNote: "This is an AI comparison of two images, not a measurement of tumor growth or shrinkage. Scans from different machines or angles cannot be compared directly. A doctor's assessment is final.",
+  spec: "Find a specialist near you", find: n => `Find a ${n} near me`,
+  save: "Save report (PDF)", hist: "Previous results", clear: "Clear history", agew: "age",
+  cls: [
+    { name: "Glioma", short: "glioma",
+      desc: "A tumor that arises from the glial (supporting) cells of the brain. It usually occurs in the cerebral hemispheres (frontal and temporal lobes), often has irregular, infiltrating borders, and may be surrounded by swelling (edema).",
+      next: "Review by a neurologist/neurosurgeon without delay.",
+      tests: ["Contrast-enhanced MRI of the brain (may include perfusion or spectroscopy)", "CT scan, if MRI is not possible", "Biopsy or tissue sample at surgery, to find the tumor grade and molecular markers (such as IDH and MGMT)", "Neurological examination", "EEG, if there have been seizures"],
+      advice: ["See a neurologist or neurosurgeon soon and bring the MRI films and reports.", "Treatment is usually planned by a team and may include surgery, radiotherapy and chemotherapy.", "Go to emergency care for a seizure, sudden weakness, confusion, repeated vomiting or sudden vision loss.", "Do not drive if you have had a seizure, until a doctor allows it."],
+      pre: ["Take anti-seizure medicines and steroids exactly as prescribed. Do not stop steroids suddenly.", "Do not skip follow-up MRI scans and doctor visits.", "If you have had a seizure: do not drive, swim alone or climb heights until a doctor allows it.", "Protect the head from injury and do not take herbal or other medicines without asking the doctor.", "Keep someone with you for support and watch for warning signs: worse headache, seizure, weakness, confusion, vomiting or vision loss."],
+      life: ["Glioma covers many grades, so survival varies widely. Glioblastoma (grade 4): median survival is about 12 to 18 months with treatment, and about 5% to 7% are alive at 5 years.", "5-year survival, low-grade diffuse astrocytoma: about 79% (age 15 to 39) and 34% (age 40 and over).", "5-year survival, anaplastic astrocytoma: about 64% (age 15 to 39) and 21% (age 40 and over).", "5-year survival, oligodendroglioma: about 93% (age 15 to 39) and 79% (age 40 and over).", "This app cannot tell the grade. It is only known after a biopsy or surgery."],
+      rec: ["Glioblastoma almost always comes back after treatment. After it returns, people often live about 6 to 12 months.", "Low-grade gliomas can return after many years, sometimes as a higher grade tumor.", "Regular MRI scans are used to catch a return early."],
+      spec: [["neurosurgeon", "neurosurgeon near me"], ["neurologist", "neurologist near me"]] },
+    { name: "Meningioma", short: "meningioma",
+      desc: "A tumor that grows from the meninges, the membranes covering the brain, so it sits on the brain's outer surface just under the skull. It is usually slow-growing, well-defined and often benign.",
+      next: "Review by a neurologist/neurosurgeon.",
+      tests: ["Contrast-enhanced MRI of the brain", "CT scan, to check calcification or bone involvement", "Angiography, if surgery is planned and blood supply must be checked", "Neurological and eye examination", "Tissue examination after surgery, to confirm the grade"],
+      advice: ["See a neurosurgeon. Small tumors without symptoms are often only watched with repeat MRI (commonly every 6 to 12 months).", "Surgery or focused radiation (radiosurgery) are options if the tumor grows or causes symptoms.", "Report new headaches, weakness, seizures or vision changes quickly."],
+      pre: ["Go to every follow-up MRI visit. Small tumors are often just watched.", "Protect the head from injury.", "Talk to the doctor before using hormone medicines such as some contraceptives or hormone replacement, because some meningiomas are hormone-sensitive.", "Avoid unnecessary head X-rays and CT scans, as radiation exposure is a known risk factor.", "Do not drive if you have had a seizure, and report new headaches, weakness or vision changes quickly."],
+      life: ["5-year survival: about 90% for grade 1, about 80% for grade 2 and about 58% for grade 3.", "10-year survival: about 66% for grade 2.", "Overall 5-year survival: about 97% (age 15 to 39) and 88% (age 40 and over).", "This app cannot tell the grade. It is only known after the tumor tissue is examined."],
+      rec: ["Grade 1: recurrence is lower, and complete removal often cures it.", "Grade 2: about 20% to 30% come back within 10 years.", "Grade 3: about 70% to 80% come back within 10 years.", "Regular MRI follow-up is needed even after surgery."],
+      spec: [["neurosurgeon", "neurosurgeon near me"], ["neurologist", "neurologist near me"]] },
+    { name: "No tumor detected", short: "tumor-free",
+      desc: "The model did not find a pattern that looks like glioma, meningioma or pituitary tumor in this image.",
+      next: "No tumor-specific step from this result alone.",
+      tests: ["None needed from this result alone", "If symptoms continue: neurological examination and a repeat or contrast MRI as the doctor advises", "Tests for other causes of the symptoms, as the doctor advises"],
+      advice: ["This result does not rule out disease. The model can miss tumors.", "See a doctor if you have persistent headaches, seizures, vision changes, weakness or balance problems.", "Ask a radiologist to read the scan."],
+      pre: ["A normal AI result does not rule out a tumor. Do not ignore symptoms.", "See a doctor for persistent headaches, seizures, vision changes, weakness or balance problems.", "Ask a radiologist to read the scan."],
+      life: ["Not applicable. No tumor pattern was found by the model."],
+      rec: ["Not applicable."],
+      spec: [["neurologist", "neurologist near me"]] },
+    { name: "Pituitary tumor", short: "pituitary tumor",
+      desc: "A tumor of the pituitary gland, located at the base of the brain in a small bony cavity (sella turcica) behind the nose. It can affect hormones and vision.",
+      next: "Review by an endocrinologist and a neurosurgeon.",
+      tests: ["Dedicated pituitary MRI with contrast", "Blood hormone tests: prolactin, cortisol, ACTH, growth hormone and IGF-1, thyroid (TSH, free T4), LH, FSH and sex hormones", "Visual field test and eye examination", "Dynamic hormone tests, if the doctor needs them"],
+      advice: ["See an endocrinologist and a neurosurgeon.", "Some tumors, such as prolactinomas, can be treated with medicines. Others may need surgery, often through the nose, or radiotherapy.", "Report vision loss, a sudden severe headache, extreme tiredness or repeated vomiting urgently."],
+      pre: ["Take hormone replacement medicines every day as prescribed.", "Ask the doctor about extra steroid doses during serious illness or surgery, and carry a card saying you take steroids.", "Have regular eye checks and hormone blood tests.", "After surgery through the nose: avoid heavy straining and hard nose blowing as advised, and report clear fluid from the nose.", "Report great thirst, passing a lot of urine, sudden severe headache or vision loss quickly."],
+      life: ["Most people with a pituitary tumor live close to a normal lifespan, because most of these tumors are benign and treatable.", "Some studies show slightly higher death rates, mostly linked to hormone imbalance, so regular hormone follow-up matters.", "Exact survival depends on tumor size, hormone type and treatment, so no single percentage applies."],
+      rec: ["About 10% to 20% of fully removed tumors come back within 5 to 10 years.", "If part of the tumor is left behind, about 12% to 58% grow again, compared with about 8% to 12% when it is fully removed.", "Radiotherapy after surgery can lower the chance of regrowth.", "Regular MRI and hormone tests are needed for years."],
+      spec: [["endocrinologist", "endocrinologist near me"], ["neurosurgeon", "neurosurgeon near me"]] }
+  ],
+  v: { upper: "upper", middle: "middle", lower: "lower" }, h: { left: "left", center: "center", right: "right" }
+},
+bn: {
+  title: "ব্রেন এমআরআই চেকার",
+  warn: "শুধুমাত্র শিক্ষা ও ডেমোর জন্য। এটি চিকিৎসা রোগনির্ণয় নয়। এমআরআই রিপোর্টের জন্য অবশ্যই ডাক্তার বা রেডিওলজিস্টের পরামর্শ নিন।",
+  s1: "1. মডেল ফাইল (brain_mri.onnx)", s2: "2. এমআরআই ছবি",
+  s3: "3. রোগীর বয়স (বছরে, ঐচ্ছিক, বয়স অনুযায়ী বেঁচে থাকার তথ্যের জন্য)", agePh: "যেমন 45",
+  s4: "4. একই ব্যক্তির আগের এমআরআই (ঐচ্ছিক, তুলনার জন্য)",
+  analyze: "বিশ্লেষণ করুন", analyzing: "বিশ্লেষণ চলছে...", finding: "আক্রান্ত অংশ খোঁজা হচ্ছে...",
+  m_auto: "মডেল স্বয়ংক্রিয়ভাবে লোড হয়েছে।", m_saved: "এই ফোনে সংরক্ষিত মডেল লোড হয়েছে।",
+  m_loaded_saved: "মডেল লোড হয়েছে এবং এই ফোনে সংরক্ষিত হয়েছে। পরের বার আর বাছাই করতে হবে না।",
+  m_loaded: "মডেল লোড হয়েছে (এই ফোনে সংরক্ষণ করা যায়নি)।",
+  m_fail: "মডেল লোড হয়নি। ইন্টারনেট ও ফাইল পরীক্ষা করুন।",
+  imgfail: "ছবি খোলা যায়নি।",
+  fail: "বিশ্লেষণ করা যায়নি। সঠিক মডেল ফাইল দিয়েছেন কিনা দেখুন।",
+  pred: "মডেলের অনুমান",
+  low: n => `কম আত্মবিশ্বাস (${n}%)। এই ফলাফলকে নির্ভরযোগ্য ধরবেন না।`,
+  notmri: "এই ছবিটি ধূসর রঙের ব্রেন এমআরআই-এর মতো দেখাচ্ছে না। মডেল যেকোনো ছবিতেই উত্তর দেয়, তাই এই ফলাফল অর্থহীন হতে পারে।",
+  rel: "এই ফলাফল কতটা নির্ভরযোগ্য?",
+  rel1: (x, s) => `পরীক্ষায় মডেল প্রকৃত ${s} ছবির ${x}% সঠিকভাবে চিনেছে।`,
+  rel2: x => `এই মডেলের সামগ্রিক পরীক্ষার নির্ভুলতা: ${x}%।`,
+  rel3: "এটি শুধু একটি সর্বজনীন ডেটাসেটে পরীক্ষা করা হয়েছে। অন্য হাসপাতাল বা মেশিনের স্ক্যানে ফল খারাপ হতে পারে।",
+  rel4: "দেখানো শতাংশ মডেলের নিজস্ব স্কোর, কোনো নিশ্চয়তা নয়।",
+  clin: "ক্লিনিক্যাল ধারণা", next: "সাধারণ পরবর্তী ধাপ:",
+  tests: "চিকিৎসা পরীক্ষা", adv: "ক্লিনিক্যাল পরামর্শ", pre: "সতর্কতা",
+  life: "আনুমানিক আয়ুষ্কাল", rec: "টিউমার ফিরে আসার হার",
+  forage: "এই বয়সের জন্য (আমেরিকান ক্যানসার সোসাইটি, ৫ বছরের আপেক্ষিক বেঁচে থাকার হার):", general: "সাধারণ তথ্য",
+  ageEnter: "বয়স-ভিত্তিক তথ্য দেখতে রোগীর বয়স লিখে আবার বিশ্লেষণ করুন।",
+  ageNone: "এই ধরনের টিউমারের জন্য বয়স-ভিত্তিক বেঁচে থাকার তথ্য পাওয়া যায়নি।",
+  ageChild: "প্রকাশিত এই তথ্য ১৫ বছর ও তার বেশি বয়সের জন্য। শিশুদের টিউমার আলাদাভাবে আচরণ করে এবং শিশু বিশেষজ্ঞ দরকার।",
+  ageLine: (n, lab, v) => `৫ বছরের বেঁচে থাকার হার, ${n}, ${lab}: প্রায় ${v}%`,
+  ageLab: ["বয়স ১৫ থেকে ৩৯", "বয়স ৪০ ও তার বেশি"],
+  gnames: ["গ্লিওব্লাস্টোমা", "অ্যানাপ্লাস্টিক অ্যাস্ট্রোসাইটোমা", "নিম্ন-গ্রেড ডিফিউজ অ্যাস্ট্রোসাইটোমা", "অলিগোডেন্ড্রোগ্লিওমা"],
+  mname: "মেনিনজিওমা (সব গ্রেড)",
+  statnote: "পরিসংখ্যানগুলো প্রকাশিত উৎস (মায়ো ক্লিনিক, আমেরিকান ক্যানসার সোসাইটি, চিকিৎসা গবেষণা) থেকে নেওয়া গোষ্ঠীগত তথ্য। এগুলো কোনো একজনের জন্য ভবিষ্যদ্বাণী নয় এবং গ্রেড, বয়স ও চিকিৎসার উপর নির্ভর করে।",
+  affected: "আক্রান্ত অংশ", hl: "চিহ্নিত অংশ:", noclear: "স্পষ্ট কোনো অংশ নেই", noarea: "কোনো অংশ চিহ্নিত হয়নি।",
+  areanote: "লাল রং দেখায় এই অনুমানের জন্য মডেল কোন অংশে সবচেয়ে বেশি নজর দিয়েছে। এটি টিউমারের সঠিক সীমানা নয়, এবং রোগীর বাম-ডান ছবির বাম-ডান থেকে উল্টো হতে পারে।",
+  area: (v, h) => (v === "মাঝের" && h === "মধ্য") ? "ছবির কেন্দ্র" : `ছবির ${v}-${h} অংশ`,
+  cmp: "আগের স্ক্যানের সাথে তুলনা", prevlbl: "আগের", currlbl: "বর্তমান",
+  cmpSame: n => `শীর্ষ অনুমান অপরিবর্তিত: ${n}`, cmpDiff: (a, b) => `শীর্ষ অনুমান বদলেছে: ${a} → ${b}`,
+  cmpNote: "এটি দুটি ছবির এআই তুলনা, টিউমার বাড়া বা কমার মাপ নয়। ভিন্ন মেশিন বা কোণ থেকে তোলা স্ক্যান সরাসরি তুলনা করা যায় না। ডাক্তারের মূল্যায়নই চূড়ান্ত।",
+  spec: "কাছের বিশেষজ্ঞ খুঁজুন", find: n => `কাছাকাছি ${n} খুঁজুন`,
+  save: "রিপোর্ট সেভ করুন (পিডিএফ)", hist: "পূর্ববর্তী ফলাফল", clear: "ইতিহাস মুছুন", agew: "বয়স",
+  cls: [
+    { name: "গ্লিওমা", short: "গ্লিওমা",
+      desc: "গ্লিয়াল (সহায়ক) কোষ থেকে সৃষ্ট মস্তিষ্কের টিউমার। সাধারণত সেরিব্রাল হেমিস্ফিয়ারে (ফ্রন্টাল ও টেম্পোরাল লোব) হয়, সীমানা প্রায়ই অনিয়মিত ও ছড়িয়ে পড়া ধরনের হয় এবং চারপাশে ফোলা (ইডিমা) থাকতে পারে।",
+      next: "দেরি না করে নিউরোলজিস্ট বা নিউরোসার্জনকে দেখান।",
+      tests: ["কনট্রাস্টসহ মস্তিষ্কের এমআরআই (পারফিউশন বা স্পেকট্রোস্কোপিসহ হতে পারে)", "এমআরআই সম্ভব না হলে সিটি স্ক্যান", "টিউমারের গ্রেড ও আণবিক মার্কার (যেমন IDH ও MGMT) জানতে বায়োপসি বা অস্ত্রোপচারে টিস্যু পরীক্ষা", "স্নায়বিক পরীক্ষা", "খিঁচুনি হলে ইইজি"],
+      advice: ["শীঘ্রই নিউরোলজিস্ট বা নিউরোসার্জনকে দেখান এবং এমআরআই ফিল্ম ও রিপোর্ট সঙ্গে নিন।", "চিকিৎসা সাধারণত একটি দল পরিকল্পনা করে এবং অস্ত্রোপচার, রেডিওথেরাপি ও কেমোথেরাপি থাকতে পারে।", "খিঁচুনি, হঠাৎ দুর্বলতা, বিভ্রান্তি, বারবার বমি বা হঠাৎ দৃষ্টি হারালে জরুরি বিভাগে যান।", "খিঁচুনি হয়ে থাকলে ডাক্তার অনুমতি না দেওয়া পর্যন্ত গাড়ি চালাবেন না।"],
+      pre: ["খিঁচুনির ওষুধ ও স্টেরয়েড ঠিক যেভাবে দেওয়া হয়েছে সেভাবে খান। স্টেরয়েড হঠাৎ বন্ধ করবেন না।", "ফলো-আপ এমআরআই ও ডাক্তারের সাক্ষাৎ বাদ দেবেন না।", "খিঁচুনি হয়ে থাকলে ডাক্তার অনুমতি না দেওয়া পর্যন্ত গাড়ি চালানো, একা সাঁতার কাটা বা উঁচুতে ওঠা বন্ধ রাখুন।", "মাথায় আঘাত থেকে বাঁচুন এবং ডাক্তারকে না জিজ্ঞেস করে ভেষজ বা অন্য ওষুধ খাবেন না।", "কাউকে সঙ্গে রাখুন এবং সতর্ক লক্ষণ দেখুন: মাথাব্যথা বাড়া, খিঁচুনি, দুর্বলতা, বিভ্রান্তি, বমি বা দৃষ্টি হারানো।"],
+      life: ["গ্লিওমার অনেক গ্রেড আছে, তাই বেঁচে থাকার হার অনেক ভিন্ন হয়। গ্লিওব্লাস্টোমা (গ্রেড ৪): চিকিৎসাসহ মধ্যমান বেঁচে থাকার সময় প্রায় ১২ থেকে ১৮ মাস এবং ৫ বছর পরে প্রায় ৫% থেকে ৭% জীবিত থাকেন।", "৫ বছরের বেঁচে থাকার হার, নিম্ন-গ্রেড ডিফিউজ অ্যাস্ট্রোসাইটোমা: প্রায় ৭৯% (বয়স ১৫ থেকে ৩৯) এবং ৩৪% (বয়স ৪০ ও তার বেশি)।", "৫ বছরের বেঁচে থাকার হার, অ্যানাপ্লাস্টিক অ্যাস্ট্রোসাইটোমা: প্রায় ৬৪% (বয়স ১৫ থেকে ৩৯) এবং ২১% (বয়স ৪০ ও তার বেশি)।", "৫ বছরের বেঁচে থাকার হার, অলিগোডেন্ড্রোগ্লিওমা: প্রায় ৯৩% (বয়স ১৫ থেকে ৩৯) এবং ৭৯% (বয়স ৪০ ও তার বেশি)।", "এই অ্যাপ গ্রেড বলতে পারে না। বায়োপসি বা অস্ত্রোপচারের পরই তা জানা যায়।"],
+      rec: ["গ্লিওব্লাস্টোমা চিকিৎসার পর প্রায় সবসময় ফিরে আসে। ফিরে এলে মানুষ প্রায়ই আরও প্রায় ৬ থেকে ১২ মাস বাঁচেন।", "নিম্ন-গ্রেড গ্লিওমা অনেক বছর পরে ফিরে আসতে পারে, কখনও উচ্চ গ্রেডের টিউমার হিসেবে।", "ফিরে আসা আগে ধরতে নিয়মিত এমআরআই করা হয়।"],
+      spec: [["নিউরোসার্জন", "neurosurgeon near me"], ["নিউরোলজিস্ট", "neurologist near me"]] },
+    { name: "মেনিনজিওমা", short: "মেনিনজিওমা",
+      desc: "মস্তিষ্কের আবরণী ঝিল্লি (মেনিনজেস) থেকে বেড়ে ওঠা টিউমার, তাই এটি খুলির ঠিক নিচে মস্তিষ্কের বাইরের পৃষ্ঠে থাকে। সাধারণত ধীরে বাড়ে, সীমানা স্পষ্ট এবং প্রায়ই বিনাইন (অক্ষতিকর)।",
+      next: "নিউরোলজিস্ট বা নিউরোসার্জনকে দেখান।",
+      tests: ["কনট্রাস্টসহ মস্তিষ্কের এমআরআই", "ক্যালসিফিকেশন বা হাড়ের সংশ্লিষ্টতা দেখতে সিটি স্ক্যান", "অস্ত্রোপচারের পরিকল্পনা থাকলে রক্ত সরবরাহ দেখতে অ্যাঞ্জিওগ্রাফি", "স্নায়বিক ও চোখের পরীক্ষা", "গ্রেড নিশ্চিত করতে অস্ত্রোপচারের পর টিস্যু পরীক্ষা"],
+      advice: ["নিউরোসার্জনকে দেখান। উপসর্গহীন ছোট টিউমার প্রায়ই শুধু নজরে রাখা হয় এবং নির্দিষ্ট সময় পরপর (সাধারণত ৬ থেকে ১২ মাস) এমআরআই করা হয়।", "টিউমার বাড়লে বা উপসর্গ দিলে অস্ত্রোপচার বা কেন্দ্রীভূত রেডিয়েশন (রেডিওসার্জারি) করা যায়।", "নতুন মাথাব্যথা, দুর্বলতা, খিঁচুনি বা দৃষ্টির পরিবর্তন হলে দ্রুত জানান।"],
+      pre: ["প্রতিটি ফলো-আপ এমআরআই-তে যান। ছোট টিউমার প্রায়ই শুধু নজরে রাখা হয়।", "মাথায় আঘাত থেকে বাঁচুন।", "হরমোন জাতীয় ওষুধ (যেমন কিছু জন্মনিয়ন্ত্রণ বা হরমোন রিপ্লেসমেন্ট) ব্যবহারের আগে ডাক্তারকে জিজ্ঞেস করুন, কারণ কিছু মেনিনজিওমা হরমোন-সংবেদনশীল।", "অপ্রয়োজনীয় মাথার এক্স-রে ও সিটি স্ক্যান এড়ান, কারণ বিকিরণ একটি পরিচিত ঝুঁকির কারণ।", "খিঁচুনি হলে গাড়ি চালাবেন না, এবং নতুন মাথাব্যথা, দুর্বলতা বা দৃষ্টির পরিবর্তন হলে দ্রুত জানান।"],
+      life: ["৫ বছরের বেঁচে থাকার হার: গ্রেড ১-এ প্রায় ৯০%, গ্রেড ২-এ প্রায় ৮০% এবং গ্রেড ৩-এ প্রায় ৫৮%।", "১০ বছরের বেঁচে থাকার হার: গ্রেড ২-এ প্রায় ৬৬%।", "সামগ্রিক ৫ বছরের বেঁচে থাকার হার: প্রায় ৯৭% (বয়স ১৫ থেকে ৩৯) এবং ৮৮% (বয়স ৪০ ও তার বেশি)।", "এই অ্যাপ গ্রেড বলতে পারে না। টিউমারের টিস্যু পরীক্ষার পরই তা জানা যায়।"],
+      rec: ["গ্রেড ১: ফিরে আসার হার কম, এবং সম্পূর্ণ অপসারণে প্রায়ই সেরে যায়।", "গ্রেড ২: ১০ বছরের মধ্যে প্রায় ২০% থেকে ৩০% ফিরে আসে।", "গ্রেড ৩: ১০ বছরের মধ্যে প্রায় ৭০% থেকে ৮০% ফিরে আসে।", "অস্ত্রোপচারের পরও নিয়মিত এমআরআই ফলো-আপ দরকার।"],
+      spec: [["নিউরোসার্জন", "neurosurgeon near me"], ["নিউরোলজিস্ট", "neurologist near me"]] },
+    { name: "টিউমার পাওয়া যায়নি", short: "টিউমারবিহীন",
+      desc: "মডেল এই ছবিতে গ্লিওমা, মেনিনজিওমা বা পিটুইটারি টিউমারের মতো কোনো ধরন খুঁজে পায়নি।",
+      next: "এই ফলাফল থেকে টিউমার-সংক্রান্ত আলাদা কোনো ধাপ নেই।",
+      tests: ["শুধু এই ফলাফল থেকে কিছু দরকার নেই", "উপসর্গ থাকলে: ডাক্তারের পরামর্শমতো স্নায়বিক পরীক্ষা এবং পুনরায় বা কনট্রাস্ট এমআরআই", "উপসর্গের অন্য কারণ জানতে ডাক্তারের পরামর্শমতো পরীক্ষা"],
+      advice: ["এই ফলাফল রোগ নেই তা প্রমাণ করে না। মডেল টিউমার মিস করতে পারে।", "ক্রমাগত মাথাব্যথা, খিঁচুনি, দৃষ্টির পরিবর্তন, দুর্বলতা বা ভারসাম্যের সমস্যা হলে ডাক্তার দেখান।", "রেডিওলজিস্টকে দিয়ে স্ক্যান দেখিয়ে নিন।"],
+      pre: ["এআই-এর স্বাভাবিক ফলাফল টিউমার নেই তা বোঝায় না। উপসর্গ অবহেলা করবেন না।", "ক্রমাগত মাথাব্যথা, খিঁচুনি, দৃষ্টির পরিবর্তন, দুর্বলতা বা ভারসাম্যের সমস্যা হলে ডাক্তার দেখান।", "রেডিওলজিস্টকে দিয়ে স্ক্যান দেখিয়ে নিন।"],
+      life: ["প্রযোজ্য নয়। মডেল কোনো টিউমারের ধরন খুঁজে পায়নি।"],
+      rec: ["প্রযোজ্য নয়।"],
+      spec: [["নিউরোলজিস্ট", "neurologist near me"]] },
+    { name: "পিটুইটারি টিউমার", short: "পিটুইটারি টিউমার",
+      desc: "পিটুইটারি গ্রন্থির টিউমার। এটি মস্তিষ্কের নিচের দিকে নাকের পেছনে ছোট হাড়ের গহ্বরে (সেলা টারসিকা) থাকে। এটি হরমোন ও দৃষ্টিকে প্রভাবিত করতে পারে।",
+      next: "এন্ডোক্রাইনোলজিস্ট ও নিউরোসার্জনকে দেখান।",
+      tests: ["কনট্রাস্টসহ বিশেষ পিটুইটারি এমআরআই", "রক্তের হরমোন পরীক্ষা: প্রোল্যাকটিন, কর্টিসল, এসিটিএইচ, গ্রোথ হরমোন ও আইজিএফ-১, থাইরয়েড (টিএসএইচ, ফ্রি টি৪), এলএইচ, এফএসএইচ ও যৌন হরমোন", "দৃষ্টিক্ষেত্র পরীক্ষা ও চোখের পরীক্ষা", "ডাক্তার চাইলে ডাইনামিক হরমোন পরীক্ষা"],
+      advice: ["এন্ডোক্রাইনোলজিস্ট ও নিউরোসার্জনকে দেখান।", "কিছু টিউমার, যেমন প্রোল্যাকটিনোমা, ওষুধে নিয়ন্ত্রণ করা যায়। অন্যগুলোতে অস্ত্রোপচার (প্রায়ই নাকের ভেতর দিয়ে) বা রেডিওথেরাপি লাগতে পারে।", "দৃষ্টি হারালে, হঠাৎ তীব্র মাথাব্যথা, অতিরিক্ত ক্লান্তি বা বারবার বমি হলে দ্রুত জানান।"],
+      pre: ["ডাক্তারের দেওয়া হরমোন রিপ্লেসমেন্ট ওষুধ প্রতিদিন খান।", "গুরুতর অসুস্থতা বা অস্ত্রোপচারের সময় অতিরিক্ত স্টেরয়েড ডোজ সম্পর্কে ডাক্তারকে জিজ্ঞেস করুন এবং স্টেরয়েড খান লেখা একটি কার্ড সঙ্গে রাখুন।", "নিয়মিত চোখের পরীক্ষা ও হরমোন রক্তপরীক্ষা করান।", "নাকের ভেতর দিয়ে অস্ত্রোপচারের পর: ডাক্তারের পরামর্শমতো জোরে চাপ দেওয়া ও জোরে নাক ঝাড়া এড়ান এবং নাক দিয়ে পরিষ্কার তরল পড়লে জানান।", "খুব তেষ্টা পাওয়া, বেশি প্রস্রাব, হঠাৎ তীব্র মাথাব্যথা বা দৃষ্টি হারালে দ্রুত জানান।"],
+      life: ["পিটুইটারি টিউমারে আক্রান্ত বেশিরভাগ মানুষ প্রায় স্বাভাবিক আয়ু পান, কারণ এর বেশিরভাগ টিউমার বিনাইন ও চিকিৎসাযোগ্য।", "কিছু গবেষণায় মৃত্যুহার সামান্য বেশি দেখা গেছে, যা মূলত হরমোনের ভারসাম্যহীনতার সাথে যুক্ত, তাই নিয়মিত হরমোন ফলো-আপ জরুরি।", "সঠিক বেঁচে থাকার হার টিউমারের আকার, হরমোনের ধরন ও চিকিৎসার উপর নির্ভর করে, তাই কোনো একটি শতাংশ প্রযোজ্য নয়।"],
+      rec: ["সম্পূর্ণ অপসারণ করা টিউমারের প্রায় ১০% থেকে ২০% ৫ থেকে ১০ বছরের মধ্যে ফিরে আসে।", "টিউমারের অংশ রয়ে গেলে প্রায় ১২% থেকে ৫৮% আবার বাড়ে, আর সম্পূর্ণ অপসারণে প্রায় ৮% থেকে ১২%।", "অস্ত্রোপচারের পর রেডিওথেরাপি আবার বাড়ার সম্ভাবনা কমাতে পারে।", "কয়েক বছর ধরে নিয়মিত এমআরআই ও হরমোন পরীক্ষা দরকার।"],
+      spec: [["এন্ডোক্রাইনোলজিস্ট", "endocrinologist near me"], ["নিউরোসার্জন", "neurosurgeon near me"]] }
+  ],
+  v: { upper: "উপরের", middle: "মাঝের", lower: "নিচের" }, h: { left: "বাম", center: "মধ্য", right: "ডান" }
+}};
+const t = k => L[lang][k];
+// 5-year relative survival (American Cancer Society): [age 15-39, age 40+]
+const AGE_STATS = { 0: [[28, 6], [64, 21], [79, 34], [93, 79]], 1: [[97, 88]] };
+
+const ul = a => "<ul>" + a.map(x => "<li>" + x + "</li>").join("") + "</ul>";
+const argmax = a => a.indexOf(Math.max(...a));
+const tick = () => new Promise(r => setTimeout(r));
+const update = () => { $("run").disabled = !(session && ready); };
+const setStatus = () => { $("mstatus").textContent = mstate ? t("m_" + mstate) : ""; };
+const show = html => { $("out").hidden = false; $("out").innerHTML = html; };
+
+function applyLang() {
+  document.documentElement.lang = lang;
+  document.querySelectorAll("[data-i18n]").forEach(e => { e.textContent = t(e.dataset.i18n); });
+  document.querySelectorAll("[data-ph]").forEach(e => { e.placeholder = t(e.dataset.ph); });
+  $("lang").textContent = lang === "en" ? "বাংলা" : "English";
+  setStatus();
+  if (last) renderResult();
+  renderHistory();
+}
+$("lang").onclick = () => {
+  lang = lang === "en" ? "bn" : "en";
+  try { localStorage.setItem("lang", lang); } catch (e) {}
+  applyLang();
+};
+
+// ---- Model: loaded from this phone's storage, from brain_mri.onnx next to this page, or chosen by hand ----
+ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
+ort.env.wasm.numThreads = 1;
+const useModel = async buf => { session = await ort.InferenceSession.create(new Uint8Array(buf)); };
+function idb() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open("mri_app", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("kv");
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function idbGet(k) {
+  try {
+    const d = await idb();
+    return await new Promise((res, rej) => { const q = d.transaction("kv").objectStore("kv").get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+  } catch (e) { return null; }
+}
+async function idbSet(k, v) {
+  try {
+    const d = await idb();
+    await new Promise((res, rej) => { const tx = d.transaction("kv", "readwrite"); tx.objectStore("kv").put(v, k); tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+    return true;
+  } catch (e) { return false; }
+}
+(async () => {
+  let buf = await idbGet("model"), how = "saved";
+  if (!buf) { try { const r = await fetch("brain_mri.onnx"); if (r.ok) { buf = await r.arrayBuffer(); how = "auto"; } } catch (e) {} }
+  if (!buf) return;
+  try { await useModel(buf); mstate = how; } catch (e) { session = null; mstate = ""; }
+  setStatus(); update();
+})();
+$("model").onchange = async e => {
+  session = null; update();
+  const f = e.target.files[0];
+  if (!f) return;
+  try {
+    const buf = await f.arrayBuffer();
+    await useModel(buf);
+    mstate = (await idbSet("model", buf)) ? "loaded_saved" : "loaded";
+  } catch (err) { mstate = "fail"; }
+  setStatus(); update();
+};
+
+// ---- Images ----
+function bindImage(inputId, imgId, setReady) {
+  $(inputId).onchange = e => {
+    setReady(false); update();
+    const f = e.target.files[0], img = $(imgId);
+    if (!f) { img.hidden = true; return; }
+    img.onload = () => { img.hidden = false; setReady(true); update(); };
+    img.onerror = () => show(t("imgfail"));
+    img.src = URL.createObjectURL(f);
+  };
+}
+bindImage("image", "preview", v => { ready = v; });
+bindImage("prev", "prevpreview", v => { prevReady = v; });
+
+function pixels(imgEl) {
+  const c = document.createElement("canvas");
+  c.width = c.height = S;
+  const ctx = c.getContext("2d");
+  ctx.drawImage(imgEl, 0, 0, S, S);
+  const px = ctx.getImageData(0, 0, S, S).data;
+  const data = new Float32Array(3 * S * S);
+  for (let i = 0; i < S * S; i++) for (let ch = 0; ch < 3; ch++) data[ch * S * S + i] = px[i * 4 + ch] / 255;
+  return { data, px, c };
+}
+// Brain MRIs are almost grayscale with a dark background. Warn if the picture is colourful or bright at the corners.
+function looksLikeMri(px) {
+  let col = 0;
+  for (let i = 0; i < S * S; i++) { const r = px[i * 4], g = px[i * 4 + 1], b = px[i * 4 + 2]; col += Math.max(r, g, b) - Math.min(r, g, b); }
+  col /= S * S;
+  let corner = 0, n = 0;
+  for (const [x0, y0] of [[0, 0], [S - 16, 0], [0, S - 16], [S - 16, S - 16]])
+    for (let y = y0; y < y0 + 16; y++) for (let x = x0; x < x0 + 16; x++) { const i = (y * S + x) * 4; corner += (px[i] + px[i + 1] + px[i + 2]) / 3; n++; }
+  corner /= n;
+  return col < 20 && corner < 120;
+}
+
+// ---- Model calls ----
+async function probs(data) {
+  const r = await session.run({ image: new ort.Tensor("float32", data, [1, 3, S, S]) });
+  return Array.from(r.probs.data);
+}
+// Occlusion map: hide one patch at a time and see how much the top class drops.
+async function heatmap(data, k, base, label) {
+  const P = 48, STEP = 16, heat = new Float32Array(S * S), cnt = new Float32Array(S * S);
+  let n = 0;
+  for (let y = 0; y + P <= S; y += STEP) for (let x = 0; x + P <= S; x += STEP) {
+    const d = data.slice();
+    for (let ch = 0; ch < 3; ch++) for (let yy = y; yy < y + P; yy++) for (let xx = x; xx < x + P; xx++) d[ch * S * S + yy * S + xx] = 0.5;
+    const drop = Math.max(0, base - (await probs(d))[k]);
+    for (let yy = y; yy < y + P; yy++) for (let xx = x; xx < x + P; xx++) { heat[yy * S + xx] += drop; cnt[yy * S + xx]++; }
+    if (++n % 6 === 0) { show(t("finding") + " " + label + n + "/144"); await tick(); }
+  }
+  let max = 0;
+  for (let i = 0; i < heat.length; i++) { heat[i] = cnt[i] ? heat[i] / cnt[i] : 0; max = Math.max(max, heat[i]); }
+  if (max > 0) for (let i = 0; i < heat.length; i++) heat[i] /= max;
+  return { heat, max };
+}
+function areaText(heat) {
+  let sx = 0, sy = 0, w = 0;
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) { const v = heat[y * S + x]; if (v > 0.5) { sx += x * v; sy += y * v; w += v; } }
+  if (!w) return t("noclear");
+  const cx = sx / w / S, cy = sy / w / S;
+  const h = cx < 0.37 ? "left" : cx > 0.63 ? "right" : "center";
+  const v = cy < 0.37 ? "upper" : cy > 0.63 ? "lower" : "middle";
+  return L[lang].area(L[lang].v[v], L[lang].h[h]);
+}
+function drawHeat(cv, src, h) {
+  if (!cv) return;
+  const g = cv.getContext("2d");
+  g.drawImage(src, 0, 0, S, S);
+  if (!h || !(h.max > 0)) return;
+  const o = g.getImageData(0, 0, S, S);
+  for (let i = 0; i < S * S; i++) {
+    const a = Math.max(0, (h.heat[i] - 0.3) / 0.7) * 0.75;
+    o.data[i * 4] = o.data[i * 4] * (1 - a) + 255 * a;
+    o.data[i * 4 + 1] *= (1 - a);
+    o.data[i * 4 + 2] *= (1 - a);
+  }
+  g.putImageData(o, 0, 0);
+}
+function ageLines(k, age) {
+  if (k === 2) return [];
+  if (!AGE_STATS[k]) return [t("ageNone")];
+  if (isNaN(age)) return [t("ageEnter")];
+  if (age < 15) return [t("ageChild")];
+  const col = age < 40 ? 0 : 1, lab = t("ageLab")[col];
+  return AGE_STATS[k].map((r, i) => t("ageLine")(k === 0 ? t("gnames")[i] : t("mname"), lab, r[col]));
+}
+
+// ---- History (kept in this browser only) ----
+const loadHist = () => { try { return JSON.parse(localStorage.getItem("hist") || "[]"); } catch (e) { return []; } };
+const saveHist = a => { try { localStorage.setItem("hist", JSON.stringify(a.slice(0, 20))); } catch (e) {} };
+function addHistory(r) {
+  const th = document.createElement("canvas");
+  th.width = th.height = 64;
+  th.getContext("2d").drawImage(r.curCanvas, 0, 0, 64, 64);
+  const a = loadHist();
+  a.unshift({ d: r.date.getTime(), k: r.k, c: Math.round(r.p[r.k] * 100), age: parseInt(r.age, 10) || "", th: th.toDataURL("image/jpeg", 0.6) });
+  saveHist(a);
+}
+function renderHistory() {
+  const a = loadHist(), hc = $("histcard");
+  if (!a.length) { hc.hidden = true; return; }
+  hc.hidden = false;
+  hc.innerHTML = `<h3>${t("hist")}</h3>` + a.map(x =>
+    `<div class="hrow"><img src="${x.th}" alt=""><div>${new Date(x.d).toLocaleString(lang === "bn" ? "bn-BD" : "en-IN")}<br><b>${L[lang].cls[x.k].name}</b> ${x.c}%${x.age ? " · " + t("agew") + " " + x.age : ""}</div></div>`).join("") +
+    `<button id="clr" class="small">${t("clear")}</button>`;
+  $("clr").onclick = () => { saveHist([]); renderHistory(); };
+}
+
+// ---- Result page ----
+function renderResult() {
+  const r = last, c = L[lang].cls, k = r.k, C = c[k], p = r.p;
+  const age = parseInt(r.age, 10), hasAge = !isNaN(age) && age >= 0 && age <= 120;
+  let h = `<div class="printonly"><h2>${t("title")}</h2><p>${r.date.toLocaleString(lang === "bn" ? "bn-BD" : "en-IN")}${hasAge ? " · " + t("agew") + " " + age : ""}</p><p><b>${t("warn")}</b></p></div>`;
+  h += `<b>${t("pred")}</b><br><br>` + p.map((v, i) => [v, c[i].name]).sort((a, b) => b[0] - a[0])
+    .map(([v, n]) => `${n}: ${(v * 100).toFixed(1)}%<div class="bar" style="width:${v * 100}%"></div>`).join("");
+  if (r.notMri) h += `<div class="low">${t("notmri")}</div>`;
+  if (p[k] < 0.7) h += `<div class="low">${t("low")(Math.round(p[k] * 100))}</div>`;
+  h += `<h3>${t("rel")}</h3>` + ul([t("rel1")(ACC.cls[k].toFixed(1), C.short), t("rel2")(ACC.overall.toFixed(1)), t("rel3"), t("rel4")]);
+  h += `<h3>${t("clin")}</h3><p><b>${C.name}</b></p><p>${C.desc}</p><p><b>${t("next")}</b> ${C.next}</p>`;
+  h += `<h3>${t("tests")}</h3>` + ul(C.tests) + `<h3>${t("adv")}</h3>` + ul(C.advice) + `<h3>${t("pre")}</h3>` + ul(C.pre);
+  const al = ageLines(k, hasAge ? age : NaN);
+  h += `<h3>${t("life")}</h3>` + (al.length ? `<p><b>${t("forage")}</b></p>` + ul(al) + `<p><b>${t("general")}</b></p>` : "") + ul(C.life);
+  h += `<h3>${t("rec")}</h3>` + ul(C.rec);
+  if (k !== 2) h += `<small>${t("statnote")}</small>`;
+  h += `<h3>${t("affected")}</h3>`;
+  if (r.heat && r.heat.max > 0) h += `<canvas id="hm" width="${S}" height="${S}"></canvas><p>${t("hl")} <b>${areaText(r.heat.heat)}</b></p><small>${t("areanote")}</small>`;
+  else h += `<p>${t("noarea")}</p>`;
+  if (r.prev) {
+    const pv = r.prev;
+    h += `<h3>${t("cmp")}</h3>`;
+    const lines = [0, 1, 2, 3].map(i => { const a = pv.p[i] * 100, b = p[i] * 100, d = b - a; return `${c[i].name}: ${a.toFixed(1)}% → ${b.toFixed(1)}% (${d >= 0 ? "+" : ""}${d.toFixed(1)})`; });
+    lines.unshift(pv.k === k ? t("cmpSame")(C.name) : t("cmpDiff")(c[pv.k].name, C.name));
+    h += ul(lines) + `<div class="two"><div><small>${t("prevlbl")}</small><canvas id="hmp" width="${S}" height="${S}"></canvas></div><div><small>${t("currlbl")}</small><canvas id="hmc" width="${S}" height="${S}"></canvas></div></div><small>${t("cmpNote")}</small>`;
+  }
+  h += `<div class="noprint"><h3>${t("spec")}</h3>` + C.spec.map(s => `<a class="btn" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(s[1])}">${t("find")(s[0])}</a>`).join("") + `<button id="pdf">${t("save")}</button></div>`;
+  show(h);
+  drawHeat($("hm"), r.curCanvas, r.heat);
+  if (r.prev) { drawHeat($("hmp"), r.prev.canvas, r.prev.heat); drawHeat($("hmc"), r.curCanvas, r.heat); }
+  $("pdf").onclick = () => window.print();
+}
+
+$("run").onclick = async () => {
+  $("run").disabled = true;
+  try {
+    show(t("analyzing"));
+    const cur = pixels($("preview")), p = await probs(cur.data), k = argmax(p);
+    const heat = k !== 2 ? await heatmap(cur.data, k, p[k], "") : null;
+    let prev = null;
+    if ($("prev").files[0] && prevReady) {
+      const pv = pixels($("prevpreview")), pp = await probs(pv.data), pk = argmax(pp);
+      const ph = pk !== 2 ? await heatmap(pv.data, pk, pp[pk], t("prevlbl") + " ") : null;
+      prev = { p: pp, k: pk, heat: ph, canvas: pv.c };
+    }
+    last = { p, k, heat, prev, notMri: !looksLikeMri(cur.px), age: $("age").value, curCanvas: cur.c, date: new Date() };
+    addHistory(last);
+    renderResult();
+    renderHistory();
+  } catch (err) { console.error(err); show(t("fail")); }
+  update();
+};
+
+applyLang();
+</script>
+</body>
+</html>
